@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+.logisim-mcp/
+.*.mcp.lock
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.tmp
