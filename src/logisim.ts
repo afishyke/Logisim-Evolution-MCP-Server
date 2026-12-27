@@ -1,3 +1,4 @@
+import { bridge, nativeAvailable, type ElectricalIssue, type Inspection, type Render, type Trace, type TraceOptions } from "./bridge.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -22,8 +23,8 @@ import { constants as fsConstants } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import type { Document, Element } from "@xmldom/xmldom";
-import { canonicalizeComponentAttributesForWrite, describeLayoutComponent, layoutGraph as optimizeLayoutGraph, listLayoutComponents } from "./layout.js";
-import type { LayoutGraphInput, LayoutPlan } from "./layout.js";
+import { routeExisting, type ExistingConnection, type LayoutSymbol, canonicalizeComponentAttributesForWrite, describeLayoutComponent, layoutGraph as optimizeLayoutGraph, listLayoutComponents } from "./layout.js";
+import type { LayoutGraphInput, LayoutPlan, Rect } from "./layout.js";
 
 const DEFAULT_EXECUTABLE = "/opt/logisim-evolution/bin/logisim-evolution";
 const MAX_PROCESS_OUTPUT = 1_000_000;
@@ -43,6 +44,7 @@ export interface ProcessResult {
   stderr: string;
   timedOut: boolean;
   outputTruncated: boolean;
+  electrical?: { circuits: number; issues: ElectricalIssue[] };
 }
 
 export interface ComponentInput {
@@ -207,11 +209,15 @@ function geometryAttributes(component: Element): Record<string, string> {
     showInTab: "false",
     trigger: "rising",
     type: "input",
-    width: ["Adder", "Register", "Counter"].includes(name) ? "8" : "1",
+    width: ["Adder", "Register", "Counter", "Subtractor", "Comparator", "BitSelector"].includes(name) ? "8" : "1",
     xor: "1",
   };
   if (["AND Gate", "OR Gate", "XOR Gate", "NAND Gate", "NOR Gate", "XNOR Gate"].includes(name)) defaults.size = "50";
   if (name === "NOT Gate") defaults.size = "30";
+  if (name === "ROM" && attributes.contents) {
+    const header = `addr/data: ${attributes.addrWidth ?? 8} ${attributes.dataWidth ?? 8}\n`;
+    if (attributes.contents.startsWith(header) && /^[0\s]+$/.test(attributes.contents.slice(header.length))) delete attributes.contents;
+  }
   const result: Record<string, string> = {};
   for (const [attributeName, value] of Object.entries(attributes)) {
     if (defaults[attributeName] === value || (/^negate\d+$/.test(attributeName) && value === "false")) continue;
@@ -306,10 +312,13 @@ export class LogisimService {
   readonly executable: string;
   readonly workspaceRoot: string;
   readonly validateWrites: boolean;
+  private readonly instance = randomUUID();
+  private readonly native: boolean;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(config: LogisimConfig = {}) {
     this.executable = resolve(config.executable ?? process.env.LOGISIM_EXECUTABLE ?? DEFAULT_EXECUTABLE);
+    this.native = nativeAvailable && (this.executable === DEFAULT_EXECUTABLE || !!process.env.LOGISIM_JAR);
     this.workspaceRoot = resolve(config.workspaceRoot ?? process.env.LOGISIM_WORKSPACE ?? process.env.HOME ?? process.cwd());
     this.validateWrites = config.validateWrites ?? process.env.LOGISIM_VALIDATE_WRITES !== "false";
   }
@@ -501,6 +510,7 @@ export class LogisimService {
   }
 
   private parseProject(xml: string, sourcePath: string): Document {
+    if (/<!DOCTYPE/i.test(xml)) throw new Error("Project document types are disabled");
     const errors: string[] = [];
     const document = new DOMParser({
       onError: (level, message) => {
@@ -614,7 +624,11 @@ export class LogisimService {
       const sourceDocument = this.parseProject(sourceXml, path);
       this.assertNoExternalResources(sourceDocument, path);
       await writeFile(snapshotPath, sourceXml, { encoding: "utf8", flag: "wx", mode: 0o600 });
-      const result = await this.run(["--locale", "en", "--new-file-format", snapshotPath, normalizedPath], timeoutMs);
+      const result: ProcessResult = this.native ? {
+        command: ["LogisimBridge", "validate"], exitCode: 0, signal: null, stdout: "", stderr: "",
+        timedOut: false, outputTruncated: false,
+        electrical: await bridge.request({ op: "validate", snapshot: snapshotPath, normalized: normalizedPath }, timeoutMs),
+      } : await this.run(["--locale", "en", "--new-file-format", snapshotPath, normalizedPath], timeoutMs);
       if (result.exitCode !== 0 || result.timedOut) {
         throw new Error(`Logisim could not load and normalize the project (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
       }
@@ -631,6 +645,11 @@ export class LogisimService {
           ...(remaining > 0 ? [`- ...and ${remaining} more change(s)`] : []),
           "Use logisim_describe_component for verified attributes and semantic port coordinates. Wire repairs usually mean an endpoint missed the real component port.",
         ].join("\n"));
+      }
+      if (result.electrical?.issues.length) {
+        const details = result.electrical.issues.slice(0, 8).map(issue => issue.circuit + ": " +
+          issue.ports.map(p => p.width + " bits at (" + p.location.x + "," + p.location.y + ") " + p.components.join(", ")).join(" vs "));
+        throw new Error("Electrical width mismatch. " + details.join("; ") + ". Inspect logisim_analyze_circuit for pin widths.");
       }
       return result;
     } finally {
@@ -709,11 +728,11 @@ export class LogisimService {
     }
   }
 
-  private async mutate(input: string, callback: (document: Document) => void): Promise<MutationResult> {
+  private async mutate(input: string, callback: (document: Document) => void | Promise<void>): Promise<MutationResult> {
     const path = await this.projectPath(input);
     return await this.exclusiveWrite(async () => await this.withFileLocks([path], async () => {
       const loaded = await this.loadProject(path);
-      callback(loaded.document);
+      await callback(loaded.document);
       return await this.saveMutation(loaded.path, loaded.document);
     }));
   }
@@ -725,7 +744,7 @@ export class LogisimService {
       if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
       try {
         const command = (await readFile(join("/proc", entry.name, "cmdline"), "utf8")).replaceAll("\0", " ").trim();
-        if (command.split(" ").includes(this.executable) || /logisim-evolution-[\w.-]+\.jar/i.test(command)) {
+        if (!command.includes("LogisimBridge.java") && (command.split(" ").includes(this.executable) || /logisim-evolution-[\w.-]+\.jar/i.test(command))) {
           processes.push({ pid: Number(entry.name), command });
         }
       } catch {
@@ -736,6 +755,7 @@ export class LogisimService {
       executable: this.executable,
       workspaceRoot: this.workspaceRoot,
       validateWrites: this.validateWrites,
+      validationEngine: this.native ? "LogisimBridge" : "CLI (inventory only)",
       version: version.stdout,
       runningProcesses: processes,
     };
@@ -1110,21 +1130,68 @@ export class LogisimService {
     return { ...result, componentIndexes, wireIndexes };
   }
 
+  async describeSubcircuits(input: string) {
+    const path = await this.projectPath(input);
+    return this.withSecureProjectSnapshot(path, ".logisim-mcp-symbols-", snapshot =>
+      bridge.request<LayoutSymbol[]>({ op:"symbols", snapshot }));
+  }
+
+  async previewLayout(request: LayoutGraphInput, input?: string) {
+    const needsSymbols = request.components.some(c => c.library === "subcircuit");
+    if (needsSymbols && !input) throw new Error("A project path is required to resolve subcircuit pins");
+    return optimizeLayoutGraph(request, needsSymbols ? await this.describeSubcircuits(input!) : []);
+  }
+
+  async routeExisting(input: string, circuit: string, connections: ExistingConnection[], region?: Rect, apply = false) {
+    const path = await this.projectPath(input);
+    const plan = async (snapshot: string) => {
+      const {geometry,issues} = await bridge.request<Inspection>({ op:"inspect", snapshot, circuit });
+      if (issues.length) throw new Error("Fix electrical width conflicts before routing");
+      const result = routeExisting(geometry,connections,region);
+      if (!apply) return {...result, applied:false};
+      const document = this.parseProject(await readFile(snapshot,"utf8"),path);
+      this.appendWires(document,this.circuit(document,circuit),result.layout);
+      const write = await this.saveMutation(path,document);
+      return {...result, ...write, applied:true};
+    };
+    const run = () => this.withSecureProjectSnapshot(path,".logisim-mcp-route-",plan);
+    return apply ? this.exclusiveWrite(() => this.withFileLocks([path],run)) : run();
+  }
+
+  private appendWires(document: Document, circuit: Element, layout: LayoutPlan) {
+    for (const wirePlan of layout.wires) {
+      const wire = document.createElement("wire");
+      wire.setAttribute("from", formatLocation(wirePlan.from.x, wirePlan.from.y));
+      wire.setAttribute("to", formatLocation(wirePlan.to.x, wirePlan.to.y));
+      circuit.appendChild(wire);
+    }
+  }
+
   async layoutGraph(input: string, circuitName: string, request: LayoutGraphInput): Promise<MutationResult & { layout: LayoutPlan; componentIndexes: Record<string, number> }> {
     let layout: LayoutPlan | null = null;
     let componentIndexes: Record<string, number> = {};
-    const result = await this.mutate(input, (document) => {
+    const result = await this.mutate(input, async (document) => {
       const circuit = this.circuit(document, circuitName);
       const existingComponents = directChildren(circuit, "comp");
       const existingWires = directChildren(circuit, "wire");
       if (existingComponents.length > 0 || existingWires.length > 0) {
         throw new Error(`Circuit '${circuitName}' must be empty before logisim_layout_graph is used`);
       }
-      layout = optimizeLayoutGraph(request);
+      const visited = new Set<string>();
+      const checkDependency = (name: string) => {
+        if (name === circuitName) throw new Error("Recursive subcircuit reference to " + name);
+        if (visited.has(name)) return;
+        visited.add(name);
+        for (const child of directChildren(this.circuit(document,name),"comp")) {
+          if (!child.hasAttribute("lib")) checkDependency(child.getAttribute("name")!);
+        }
+      };
+      for (const c of request.components) if (c.library === "subcircuit") checkDependency(c.name);
+      layout = await this.previewLayout(request,input);
       componentIndexes = {};
       for (const componentPlan of layout.components) {
         const component = document.createElement("comp");
-        component.setAttribute("lib", componentPlan.library);
+        if (componentPlan.library !== "subcircuit") component.setAttribute("lib", componentPlan.library);
         component.setAttribute("name", componentPlan.name);
         component.setAttribute("loc", formatLocation(componentPlan.anchor.x, componentPlan.anchor.y));
         for (const [name, value] of Object.entries(componentPlan.attributes).sort(([left], [right]) => left.localeCompare(right))) {
@@ -1136,12 +1203,7 @@ export class LogisimService {
         componentIndexes[componentPlan.id] = directChildren(circuit, "comp").length;
         circuit.appendChild(component);
       }
-      for (const wirePlan of layout.wires) {
-        const wire = document.createElement("wire");
-        wire.setAttribute("from", formatLocation(wirePlan.from.x, wirePlan.from.y));
-        wire.setAttribute("to", formatLocation(wirePlan.to.x, wirePlan.to.y));
-        circuit.appendChild(wire);
-      }
+      this.appendWires(document,circuit,layout);
     });
     if (!layout) throw new Error("Layout engine did not produce a plan");
     return { ...result, layout, componentIndexes };
@@ -1162,6 +1224,46 @@ export class LogisimService {
       const result = await this.validatePath(path, timeoutMs);
       return { ...result, path, valid: result.exitCode === 0 && !result.timedOut };
     }));
+  }
+
+  async inspectElectrical(input: string, circuit?: string): Promise<Inspection> {
+    const path = await this.projectPath(input);
+    return this.withSecureProjectSnapshot(path, ".logisim-mcp-check-", snapshot =>
+      bridge.request({ op: "inspect", snapshot, circuit }));
+  }
+
+  async openSimulation(input: string, circuit?: string) {
+    const path = await this.projectPath(input);
+    const session = randomUUID();
+    const info = await this.withSecureProjectSnapshot(path, ".logisim-mcp-sim-", snapshot =>
+      bridge.request<{circuit: string; cycle: number}>({ op: "open", snapshot, circuit, session: this.instance + session }));
+    return { ...info, path, session };
+  }
+
+  async trace(session: string, options: TraceOptions) {
+    const frames = options.steps.reduce((n, step) => n + Math.max(1, step.cycles ?? 0), 0);
+    if (frames > 4096 || frames * (options.watch?.length || 64) > 32768) throw new Error("Reduce steps or watches to at most 4096 frames and 32768 samples");
+    return bridge.request<Trace>({ ...options, op: "trace", session: this.instance + session });
+  }
+
+  async loadMemory(session: string, component: string, words: string[], scope = "", offset = 0) {
+    return bridge.request<{loaded: number; width: number; offset: number; cycle: number}>({
+      op: "loadMemory", session: this.instance + session, component, scope, offset, words,
+    });
+  }
+
+  async readMemory(session: string, component: string, scope = "", offset = 0, count = 16) {
+    return bridge.request<{words: string[]; width: number; offset: number}>({
+      op: "memory", session: this.instance + session, component, scope, offset, count,
+    });
+  }
+
+  async render(session: string, scope = "", width = 1400) {
+    return bridge.request<Render>({ op: "render", session: this.instance + session, scope, width });
+  }
+
+  async closeSimulation(session: string) {
+    return bridge.request<{closed:boolean}>({ op: "close", session: this.instance + session });
   }
 
   async truthTable(input: string, circuitName?: string, timeoutMs = 30_000): Promise<ProcessResult & { path: string }> {

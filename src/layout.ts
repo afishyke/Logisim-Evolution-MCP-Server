@@ -1,3 +1,7 @@
+import type { Geometry } from "./bridge.js";
+import { datapathCatalog, datapathGeometry } from "./datapath.js";
+import { RoutingGrid } from "./routing-grid.js";
+
 export type Facing = "east" | "south" | "west" | "north";
 export type PortRole = "driver" | "sink";
 
@@ -14,6 +18,7 @@ export interface Rect {
 }
 
 export interface LayoutComponentInput {
+  anchor?: Point;
   id: string;
   library: string;
   name: string;
@@ -42,6 +47,7 @@ export interface LayoutWeights {
 }
 
 export interface LayoutOptionsInput {
+  keepouts?: Rect[];
   grid?: number;
   componentClearance?: number;
   wireClearance?: number;
@@ -115,6 +121,7 @@ export interface LayoutPlan {
 }
 
 export interface LayoutCertificate {
+  keepoutsChecked: number;
   componentClearance: number;
   wireClearance: number;
   wireSpacing: number;
@@ -145,7 +152,7 @@ export interface ComponentCatalogDescription {
   attributes: ComponentAttributeDescription[];
 }
 
-interface PortGeometry {
+export interface PortGeometry {
   id: string;
   offset: Point;
   escape: Facing;
@@ -154,7 +161,7 @@ interface PortGeometry {
   required: boolean;
 }
 
-interface ComponentGeometry {
+export interface ComponentGeometry {
   bounds: Rect;
   footprint?: Rect;
   labelBounds?: Rect;
@@ -179,6 +186,8 @@ interface Net {
 }
 
 interface LayoutOptions {
+  wireObstacles?: Rect[];
+  keepouts: Rect[];
   grid: number;
   componentClearance: number;
   wireClearance: number;
@@ -235,6 +244,7 @@ const LABEL_LOCATION_ATTRIBUTE: ComponentAttributeDescription = { name: "labello
 const LED_COLOR_ATTRIBUTE: ComponentAttributeDescription = { name: "color", type: "Java Color.decode or #RRGGBBAA", default: "#f00000" };
 const SPLITTER_BIT_ATTRIBUTE: ComponentAttributeDescription = { name: "bitN", type: "dynamic enum string", values: ["none", "0..fanout-1"], affectsGeometry: true, notes: "Replace N with a canonical zero-based bit index below incoming." };
 const COMPONENT_CATALOG: ComponentCatalogDescription[] = [
+  ...datapathCatalog,
   {
     library: "0", name: "Pin", summary: "Circuit input driver or circuit output sink, including buses.",
     attributes: [FACING_ATTRIBUTE, WIDTH_ATTRIBUTE, { name: "type", type: "enum", default: "input", values: ["input", "output"], notes: "Output Pins are sinks inside the circuit." }, { name: "output", type: "legacy boolean string", values: ["true", "false"], notes: "Accepted as a legacy alias and canonicalized to type='output'." }, { name: "appearance", type: "enum", default: "NewPins", values: ["NewPins", "classic"], affectsGeometry: true }, { name: "radix", type: "enum", default: "2", values: ["2"], affectsGeometry: true }, { name: "behavior", type: "enum", default: "simple", values: ["simple", "tristate", "pulldown", "pullup"] }, { name: "initial", type: "hex string" }, LABEL_ATTRIBUTE, LABEL_FONT_ATTRIBUTE],
@@ -345,24 +355,6 @@ function validateColor(value: string, name: string): void {
   if (decoded < -2_147_483_648n || decoded > 2_147_483_647n) {
     throw new LayoutError("INVALID_ATTRIBUTE", `Attribute '${name}' is outside Java Integer.decode's signed 32-bit range; got '${value}'`);
   }
-}
-
-function defaultSplitterDistribution(fanout: number, incoming: number): number[] {
-  const result: number[] = [];
-  const perBranch = Math.floor(incoming / fanout);
-  let extras = incoming % fanout;
-  let branch = 0;
-  let remaining = 0;
-  for (let bit = 0; bit < incoming; bit += 1) {
-    if (remaining === 0) {
-      remaining = perBranch + (extras > 0 ? 1 : 0);
-      if (extras > 0) extras -= 1;
-      branch += 1;
-    }
-    result.push(branch - 1);
-    remaining -= 1;
-  }
-  return result;
 }
 
 function lexical(left: string, right: string): number {
@@ -854,6 +846,9 @@ function resolveComponent(input: LayoutComponentInput): ResolvedComponent {
         attributes,
       };
     }
+  } else if (datapathCatalog.some(c => c.name === input.name && c.library === input.library)) {
+    supportsFacing = false;
+    geometry = datapathGeometry(input, attributes);
   } else {
     throw new LayoutError("UNSUPPORTED_COMPONENT", `No verified geometry for library ${input.library} component '${input.name}'`);
   }
@@ -879,11 +874,11 @@ function resolveComponent(input: LayoutComponentInput): ResolvedComponent {
   }
   const catalogDescription = COMPONENT_CATALOG.find((component) => component.library === input.library && component.name === input.name);
   if (input.library === "0" && input.name === "Splitter") {
-    const fanout = Number(attributes.fanout ?? "2");
-    const incoming = Number(attributes.incoming ?? "2");
-    defaultSplitterDistribution(fanout, incoming).forEach((branch, bit) => {
-      if (geometry.attributes[`bit${bit}`] === String(branch)) delete geometry.attributes[`bit${bit}`];
-    });
+    // XML defaults are indexed by bit. The editor's even distribution
+    // after resizing a splitter is not the mapping for omitted XML fields.
+    for (let bit = 0; bit < Number(attributes.incoming ?? 2); bit++) {
+      if (geometry.attributes[`bit${bit}`] === String(bit)) delete geometry.attributes[`bit${bit}`];
+    }
   }
   for (const attribute of catalogDescription?.attributes ?? []) {
     if (attribute.name === "appearance" || attribute.name === "negateN" || attribute.default === undefined) continue;
@@ -983,7 +978,16 @@ function normalizedOptions(input: LayoutOptionsInput = {}): LayoutOptions {
     }
   }
   const grid = integer(input.grid, 10, "grid", 5, 100);
+  const keepouts = input.keepouts ?? [];
+  if (keepouts.length > 64) throw new LayoutError("INVALID_OPTIONS", "At most 64 keepouts are supported");
+  for (const rect of keepouts) {
+    if (![rect.left, rect.top, rect.right, rect.bottom].every((n) => Number.isInteger(n) && Math.abs(n) <= 1_000_000)
+      || rect.left >= rect.right || rect.top >= rect.bottom) {
+      throw new LayoutError("INVALID_OPTIONS", "Each keepout requires bounded integer coordinates and positive width and height");
+    }
+  }
   const options: LayoutOptions = {
+    keepouts,
     grid,
     componentClearance: integer(input.componentClearance, 30, "componentClearance", 0, 500),
     wireClearance: integer(input.wireClearance, 10, "wireClearance", 0, 200),
@@ -1024,7 +1028,7 @@ function terminalKey(endpoint: LayoutEndpointInput): string {
   return `${endpoint.component}.${endpoint.port}`;
 }
 
-function validateGraph(components: ResolvedComponent[], connections: LayoutConnectionInput[]): { nets: Net[]; adjacency: Map<string, Set<string>> } {
+function validateGraph(components: ResolvedComponent[], connections: LayoutConnectionInput[], allowDisconnected = false): { nets: Net[]; adjacency: Map<string, Set<string>> } {
   const componentMap = new Map<string, ResolvedComponent>();
   for (const component of components) {
     if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(component.id)) throw new LayoutError("INVALID_GRAPH", `Invalid component id '${component.id}'`);
@@ -1082,7 +1086,7 @@ function validateGraph(components: ResolvedComponent[], connections: LayoutConne
       sinks: [...group.sinks.values()].sort((left, right) => lexical(left.key, right.key)),
     };
   });
-  if (components.length > 0) {
+  if (!allowDisconnected && components.length > 0) {
     const reached = new Set<string>();
     const queue = [components[0]!.id];
     while (queue.length > 0) {
@@ -1104,7 +1108,6 @@ function directedAdjacency(components: ResolvedComponent[], nets: Net[]): { outg
   const incoming = new Map(components.map((component) => [component.id, new Set<string>()]));
   for (const net of nets) {
     for (const sink of net.sinks) {
-      if (net.driver.component === sink.component) continue;
       outgoing.get(net.driver.component)!.add(sink.component);
       incoming.get(sink.component)!.add(net.driver.component);
     }
@@ -1261,6 +1264,7 @@ function automaticRegion(components: ResolvedComponent[], nets: Net[], options: 
 }
 
 function placeComponents(components: ResolvedComponent[], nets: Net[], region: Rect, options: LayoutOptions, variant: number, scale: number): LayoutComponentPlan[] {
+  if (components.every(c => c.anchor)) return finalizePlacement(components, new Map(), region, options);
   const componentMap = new Map(components.map((component) => [component.id, component]));
   const layers = computeLayers(components, nets, variant);
   const { outgoing } = directedAdjacency(components, nets);
@@ -1301,10 +1305,71 @@ function placeComponents(components: ResolvedComponent[], nets: Net[], region: R
     }
     cursorX = anchorX + maxRight + horizontalGap;
   });
-  const plans = components.map((component): LayoutComponentPlan => {
-    const anchor = anchors.get(component.id)!;
+  return finalizePlacement(components, anchors, region, options);
+}
+
+// In a constrained drawing, place locked components first. If a nominal
+// anchor collides, the nearest legal grid point lies on the original row
+// or next to an obstacle boundary. Check only those rows and free intervals.
+function freeAnchor(preferred: Point, bounds: Rect, obstacles: Rect[], region: Rect, options: LayoutOptions): Point | null {
+  const { grid, componentClearance: gap } = options;
+  const minX = snapUp(region.left + gap - bounds.left, grid);
+  const maxX = snapDown(region.right - gap - bounds.right, grid);
+  const minY = snapUp(region.top + gap - bounds.top, grid);
+  const maxY = snapDown(region.bottom - gap - bounds.bottom, grid);
+  if (minX > maxX || minY > maxY) return null;
+  const rows = new Set([Math.max(minY, Math.min(maxY, preferred.y))]);
+  const forbidden = obstacles.map((rect) => {
+    const above = snapDown(rect.top - gap - bounds.bottom, grid);
+    const below = snapUp(rect.bottom + gap - bounds.top, grid);
+    rows.add(above);
+    rows.add(below);
+    return {
+      above, below,
+      left: snapDown(rect.left - gap - bounds.right, grid),
+      right: snapUp(rect.right + gap - bounds.left, grid),
+    };
+  }).sort((a, b) => a.left - b.left);
+  let best: Point | null = null;
+  let distance = Infinity;
+  for (const y of rows) {
+    if (y < minY || y > maxY || Math.abs(y - preferred.y) > distance) continue;
+    let start = minX;
+    const consider = (end: number): void => {
+      if (start > end) return;
+      const x = Math.max(start, Math.min(end, preferred.x));
+      const d = Math.abs(x - preferred.x) + Math.abs(y - preferred.y);
+      if (!best || d < distance || (d === distance && (y < best.y || (y === best.y && x < best.x)))) {
+        best = { x, y };
+        distance = d;
+      }
+    };
+    for (const rect of forbidden) {
+      if (y <= rect.above || y >= rect.below) continue;
+      consider(Math.min(maxX, rect.left));
+      start = Math.max(start, rect.right);
+    }
+    consider(maxX);
+    if (distance === 0) break;
+  }
+  return best;
+}
+
+function finalizePlacement(components: ResolvedComponent[], anchors: Map<string, Point>, region: Rect, options: LayoutOptions): LayoutComponentPlan[] {
+  const obstacles = [...options.keepouts];
+  const constrained = obstacles.length > 0 || components.some((component) => component.anchor);
+  const ordered = constrained ? [...components].sort((a, b) => Number(!!b.anchor) - Number(!!a.anchor)) : components;
+  const plans = ordered.map((component): LayoutComponentPlan => {
+    const preferred = anchors.get(component.id)!;
+    const relative = component.geometry.footprint ?? component.geometry.bounds;
+    const anchor = component.anchor ?? (constrained ? freeAnchor(preferred, relative, obstacles, region, options) : preferred);
+    if (!anchor) throw new LayoutError("NO_PLACEMENT_CANDIDATE", `No free position for '${component.id}' within the layout region`);
+    const footprint = absoluteRect(anchor, relative);
+    if (options.keepouts.some((rect) => rectsOverlap(footprint, rect, options.componentClearance))) {
+      throw new LayoutError("NO_PLACEMENT_CANDIDATE", `Component '${component.id}' violates keepout clearance`);
+    }
+    obstacles.push(footprint);
     const bounds = absoluteRect(anchor, component.geometry.bounds);
-    const footprint = absoluteRect(anchor, component.geometry.footprint ?? component.geometry.bounds);
     const labelBounds = component.geometry.labelBounds ? absoluteRect(anchor, component.geometry.labelBounds) : undefined;
     const ports = component.geometry.ports.map((port): LayoutPortPlan => ({
       id: port.id,
@@ -1407,7 +1472,7 @@ function placeSccFrames(components: ResolvedComponent[], nets: Net[], region: Re
   // perimeter in the middle of the available canvas and place direct control
   // sources above/below it.  This is still topology-driven (not component-id
   // driven), and leaves two deterministic exterior routing channels.
-  if (frames.length === 1) {
+  if (frames.length === 1 && frames[0]!.length > 1) {
     const frame = canonicalSccOrder(frames[0]!, nets);
     const frameX = snapUp(region.left + Math.max(280, options.componentClearance * 4), options.grid);
     const frameY = snapUp(region.top + Math.max(480, options.componentClearance * 8), options.grid);
@@ -1442,20 +1507,7 @@ function placeSccFrames(components: ResolvedComponent[], nets: Net[], region: Re
       }
     }
   }
-  const plans = components.map((component): LayoutComponentPlan => {
-    const anchor = anchors.get(component.id)!;
-    const bounds = absoluteRect(anchor, component.geometry.bounds);
-    const footprint = absoluteRect(anchor, component.geometry.footprint ?? component.geometry.bounds);
-    const labelBounds = component.geometry.labelBounds ? absoluteRect(anchor, component.geometry.labelBounds) : undefined;
-    return { id: component.id, library: component.library, name: component.name, attributes: { ...component.geometry.attributes }, anchor, bounds, footprint, labelBounds, ports: component.geometry.ports.map((port) => ({ id: port.id, role: port.role, width: port.width, required: port.required, point: { x: anchor.x + port.offset.x, y: anchor.y + port.offset.y }, escape: port.escape })) };
-  }).sort((left, right) => lexical(left.id, right.id));
-  for (const component of plans) {
-    if (!onGrid(component.anchor.x, options.grid) || !onGrid(component.anchor.y, options.grid)) throw new LayoutError("NO_PLACEMENT_CANDIDATE", `Anchor for '${component.id}' is off grid`);
-    if (component.footprint.left < region.left + options.componentClearance || component.footprint.top < region.top + options.componentClearance || component.footprint.right > region.right - options.componentClearance || component.footprint.bottom > region.bottom - options.componentClearance) throw new LayoutError("NO_PLACEMENT_CANDIDATE", `Component '${component.id}' does not fit inside the layout region`);
-    if (component.ports.some((port) => !onGrid(port.point.x, options.grid) || !onGrid(port.point.y, options.grid))) throw new LayoutError("NO_PLACEMENT_CANDIDATE", `Port on '${component.id}' is off the ${options.grid}-unit routing grid`);
-  }
-  for (let left = 0; left < plans.length; left += 1) for (let right = left + 1; right < plans.length; right += 1) if (rectsOverlap(plans[left]!.footprint, plans[right]!.footprint, options.componentClearance)) throw new LayoutError("NO_PLACEMENT_CANDIDATE", `Components '${plans[left]!.id}' and '${plans[right]!.id}' overlap or violate clearance`);
-  return plans;
+  return finalizePlacement(components, anchors, region, options);
 }
 
 function addPoint(point: Point, direction: Facing, distance: number): Point {
@@ -1499,146 +1551,6 @@ function escapeStub(component: LayoutComponentPlan, port: LayoutPortPlan, option
     points.push(current);
   } while (pointInside(obstacle, current));
   return points;
-}
-
-class MinHeap<T> {
-  private readonly values: Array<{ priority: number; tie: string; value: T }> = [];
-
-  get size(): number { return this.values.length; }
-
-  push(value: T, priority: number, tie: string): void {
-    this.values.push({ value, priority, tie });
-    let index = this.values.length - 1;
-    while (index > 0) {
-      const parent = Math.floor((index - 1) / 2);
-      if (this.compare(parent, index) <= 0) break;
-      [this.values[parent], this.values[index]] = [this.values[index]!, this.values[parent]!];
-      index = parent;
-    }
-  }
-
-  pop(): T | undefined {
-    const first = this.values[0];
-    const last = this.values.pop();
-    if (!first) return undefined;
-    if (this.values.length > 0 && last) {
-      this.values[0] = last;
-      let index = 0;
-      while (true) {
-        const left = index * 2 + 1;
-        const right = left + 1;
-        let smallest = index;
-        if (left < this.values.length && this.compare(left, smallest) < 0) smallest = left;
-        if (right < this.values.length && this.compare(right, smallest) < 0) smallest = right;
-        if (smallest === index) break;
-        [this.values[index], this.values[smallest]] = [this.values[smallest]!, this.values[index]!];
-        index = smallest;
-      }
-    }
-    return first.value;
-  }
-
-  private compare(left: number, right: number): number {
-    const a = this.values[left]!;
-    const b = this.values[right]!;
-    return a.priority - b.priority || lexical(a.tie, b.tie);
-  }
-}
-
-interface SearchState {
-  point: Point;
-  direction: number;
-  stateKey: string;
-  cost: number;
-}
-
-function routePath(
-  start: Point,
-  startDirection: Facing,
-  goals: Set<string>,
-  net: string,
-  placements: LayoutComponentPlan[],
-  allowed: Set<string>,
-  allowedEdges: Set<string>,
-  nodeOwners: Map<string, string>,
-  keepoutOwners: Map<string, string>,
-  edgeOwners: Map<string, string>,
-  region: Rect,
-  options: LayoutOptions,
-  budget: SearchBudget,
-): { path: Point[]; cost: number } {
-  if (goals.has(key(start))) return { path: [start], cost: 0 };
-  const goalPoints = [...goals].map(parsePoint);
-  const queue = new MinHeap<SearchState>();
-  const initialDirection = DIRECTIONS.findIndex((item) => item.facing === startDirection);
-  const initialKey = `${key(start)}|${initialDirection}`;
-  const best = new Map<string, number>([[initialKey, 0]]);
-  const previous = new Map<string, string>();
-  queue.push({ point: start, direction: initialDirection, stateKey: initialKey, cost: 0 }, 0, initialKey);
-  const lengthCost = Math.max(0.001, options.weights.length * options.grid);
-  const bendCost = options.weights.bends;
-  const congestionCost = options.weights.congestion;
-  const goalBounds = {
-    left: Math.min(...goalPoints.map((goal) => goal.x)),
-    right: Math.max(...goalPoints.map((goal) => goal.x)),
-    top: Math.min(...goalPoints.map((goal) => goal.y)),
-    bottom: Math.max(...goalPoints.map((goal) => goal.y)),
-  };
-  const heuristic = (point: Point): number => {
-    const dx = point.x < goalBounds.left ? goalBounds.left - point.x : point.x > goalBounds.right ? point.x - goalBounds.right : 0;
-    const dy = point.y < goalBounds.top ? goalBounds.top - point.y : point.y > goalBounds.bottom ? point.y - goalBounds.bottom : 0;
-    return ((dx + dy) / options.grid) * Math.min(lengthCost, lengthCost * 0.05);
-  };
-  const blockedByBody = (point: Point): boolean => {
-    if (allowed.has(key(point))) return false;
-    return placements.some((component) => componentObstacles(component).some((obstacle) => pointInside(expanded(obstacle, options.wireClearance), point)));
-  };
-  while (queue.size > 0) {
-    const current = queue.pop()!;
-    const currentCost = best.get(current.stateKey);
-    if (currentCost === undefined || current.cost !== currentCost) continue;
-    budget.used += 1;
-    if (budget.used > budget.limit) throw new LayoutError("SEARCH_LIMIT", `Layout exceeded its aggregate budget of ${budget.limit} A* states while routing '${net}'`);
-    if (goals.has(key(current.point))) {
-      const path = [current.point];
-      let cursor = current.stateKey;
-      while (previous.has(cursor)) {
-        cursor = previous.get(cursor)!;
-        path.push(parsePoint(cursor.split("|")[0]!));
-      }
-      path.reverse();
-      return { path, cost: currentCost };
-    }
-    DIRECTIONS.forEach((direction, directionIndex) => {
-      const next = { x: current.point.x + direction.dx * options.grid, y: current.point.y + direction.dy * options.grid };
-      if (next.x < region.left || next.x > region.right || next.y < region.top || next.y > region.bottom) return;
-      const nextKey = key(next);
-      const owner = nodeOwners.get(nextKey);
-      if (owner && owner !== net) return;
-      const keepoutOwner = keepoutOwners.get(nextKey);
-      if (keepoutOwner && keepoutOwner !== net) return;
-      if (blockedByBody(next)) return;
-      const connectionKey = edgeKey(current.point, next);
-      if (!allowedEdges.has(connectionKey)
-        && placements.some((component) => componentObstacles(component).some((obstacle) => segmentIntersectsRectInterior(current.point, next, expanded(obstacle, options.wireClearance))))) return;
-      const edgeOwner = edgeOwners.get(connectionKey);
-      if (edgeOwner && edgeOwner !== net) return;
-      let pressure = 0;
-      for (const nearby of DIRECTIONS) {
-        const nearbyOwner = nodeOwners.get(key({ x: next.x + nearby.dx * options.grid, y: next.y + nearby.dy * options.grid }));
-        if (nearbyOwner && nearbyOwner !== net) pressure += 1;
-      }
-      const bend = current.direction === directionIndex ? 0 : 1;
-      const stepCost = edgeOwner === net ? lengthCost * 0.05 : lengthCost;
-      const nextCost = currentCost + stepCost + bend * bendCost + pressure * congestionCost;
-      const stateKey = `${nextKey}|${directionIndex}`;
-      if (nextCost >= (best.get(stateKey) ?? Number.POSITIVE_INFINITY)) return;
-      best.set(stateKey, nextCost);
-      previous.set(stateKey, current.stateKey);
-      queue.push({ point: next, direction: directionIndex, stateKey, cost: nextCost }, nextCost + heuristic(next), stateKey);
-    });
-  }
-  throw new LayoutError("UNROUTABLE_NET", `No orthogonal route exists for net '${net}'`);
 }
 
 function compressEdges(edges: UnitEdge[]): LayoutWirePlan[] {
@@ -1748,7 +1660,7 @@ function sccFeedbackRoutes(placements: LayoutComponentPlan[], nets: Net[]): Feed
   const outgoing = new Map(ids.map((id) => [id, new Set<string>()]));
   for (const net of nets) {
     for (const sink of net.sinks) {
-      if (net.driver.component !== sink.component) outgoing.get(net.driver.component)!.add(sink.component);
+      outgoing.get(net.driver.component)!.add(sink.component);
     }
   }
   const result: FeedbackRoute[] = [];
@@ -1772,50 +1684,44 @@ function routePlacement(placements: LayoutComponentPlan[], nets: Net[], region: 
   const componentMap = new Map(placements.map((component) => [component.id, component]));
   const portMap = new Map<string, { component: LayoutComponentPlan; port: LayoutPortPlan }>();
   for (const component of placements) for (const port of component.ports) portMap.set(`${component.id}.${port.id}`, { component, port });
-  const nodeOwners = new Map<string, string>();
-  const keepoutOwners = new Map<string, string>();
-  const edgeOwners = new Map<string, string>();
+  const grid = new RoutingGrid(region, options.grid, options.wireSpacing);
+  const barriers = options.wireObstacles ?? options.keepouts;
+  for (const rect of barriers) grid.block(expanded(rect, options.wireClearance));
+  const netNumbers = new Map(nets.map((net, index) => [net.id, index + 1]));
+  const ports = new Set<string>();
+  for (const component of placements) {
+    for (const obstacle of componentObstacles(component)) grid.block(expanded(obstacle, options.wireClearance));
+    for (const port of component.ports) {
+      ports.add(key(port.point));
+      grid.blockPort(port.point);
+    }
+  }
   const unitEdges = new Map<string, UnitEdge>();
-  const allowedByNet = new Map<string, Set<string>>();
-  const allowedEdgesByNet = new Map<string, Set<string>>();
   const stubByTerminal = new Map<string, Point[]>();
   const reserve = (point: Point, net: string): void => {
-    const existing = nodeOwners.get(key(point));
-    if (existing && existing !== net) throw new LayoutError("UNROUTABLE_NET", `Nets '${existing}' and '${net}' conflict near a component port`);
-    const keepoutOwner = keepoutOwners.get(key(point));
-    if (keepoutOwner && keepoutOwner !== net) throw new LayoutError("UNROUTABLE_NET", `Nets '${keepoutOwner}' and '${net}' violate ${options.wireSpacing}-unit wire spacing`);
-    nodeOwners.set(key(point), net);
-    if (options.wireSpacing > 0) {
-      const radius = Math.ceil(options.wireSpacing / options.grid) - 1;
-      for (let dx = -radius; dx <= radius; dx += 1) {
-        for (let dy = -radius; dy <= radius; dy += 1) {
-          if (Math.max(Math.abs(dx), Math.abs(dy)) * options.grid >= options.wireSpacing) continue;
-          const nearbyKey = key({ x: point.x + dx * options.grid, y: point.y + dy * options.grid });
-          const owner = keepoutOwners.get(nearbyKey);
-          if (!owner) keepoutOwners.set(nearbyKey, net);
-          else if (owner !== net) keepoutOwners.set(nearbyKey, "*");
-        }
-      }
-    }
+    const conflict = grid.reserve(point, netNumbers.get(net)!);
+    if (conflict > 0) throw new LayoutError("UNROUTABLE_NET", `Nets '${nets[conflict - 1]!.id}' and '${net}' conflict near a component port`);
+    if (conflict < 0) throw new LayoutError("UNROUTABLE_NET", `Net '${net}' violates ${options.wireSpacing}-unit wire spacing`);
   };
   const addUnit = (a: Point, b: Point, net: string): void => {
     reserve(a, net);
     reserve(b, net);
-    const id = edgeKey(a, b);
-    const existing = edgeOwners.get(id);
-    if (existing && existing !== net) throw new LayoutError("UNROUTABLE_NET", `Nets '${existing}' and '${net}' share a wire segment`);
-    edgeOwners.set(id, net);
-    unitEdges.set(`${net}|${id}`, { a: { ...a }, b: { ...b }, net });
+    unitEdges.set(edgeKey(a, b), { a, b, net });
+  };
+  const routePath = (start: Point, direction: Facing, goals: Point[], net: string): Point[] => {
+    const path = grid.search(start, DIRECTIONS.findIndex((item) => item.facing === direction), goals, netNumbers.get(net)!, options.weights, budget);
+    if (budget.used > budget.limit) throw new LayoutError("SEARCH_LIMIT", `Layout exceeded its aggregate budget of ${budget.limit} A* states while routing '${net}'`);
+    if (!path) throw new LayoutError("UNROUTABLE_NET", `No orthogonal route exists for net '${net}'`);
+    return path;
   };
   for (const net of nets) {
-    const allowed = allowedByNet.get(net.id) ?? new Set<string>();
-    allowedByNet.set(net.id, allowed);
-    const allowedEdges = allowedEdgesByNet.get(net.id) ?? new Set<string>();
-    allowedEdgesByNet.set(net.id, allowedEdges);
     for (const terminal of [net.driver, ...net.sinks]) {
       const resolved = portMap.get(terminal.key)!;
       const points = escapeStub(resolved.component, resolved.port, options, region);
       for (let index = 1; index < points.length; index += 1) {
+        if (barriers.some((rect) => segmentIntersectsRectInterior(points[index - 1]!, points[index]!, expanded(rect, options.wireClearance)))) {
+          throw new LayoutError("UNROUTABLE_NET", `Escape for '${terminal.key}' intersects a keepout`);
+        }
         for (const obstacle of placements) {
           for (const obstacleRect of componentObstacles(obstacle)) {
             const ownBody = obstacle.id === resolved.component.id && obstacleRect === obstacle.bounds;
@@ -1826,9 +1732,8 @@ function routePlacement(placements: LayoutComponentPlan[], nets: Net[], region: 
         }
       }
       stubByTerminal.set(`${net.id}|${terminal.key}`, points);
-      points.forEach((point) => allowed.add(key(point)));
       for (let index = 1; index < points.length; index += 1) {
-        allowedEdges.add(edgeKey(points[index - 1]!, points[index]!));
+        if (ports.has(key(points[index]!))) throw new LayoutError("UNROUTABLE_NET", `Escape for '${terminal.key}' hits another port`);
         addUnit(points[index - 1]!, points[index]!, net.id);
       }
     }
@@ -1836,20 +1741,18 @@ function routePlacement(placements: LayoutComponentPlan[], nets: Net[], region: 
   const routePending = (net: Net, tree: Set<string>, pending: Map<string, Terminal>): void => {
     while (pending.size > 0) {
       const treePoints = [...tree].map(parsePoint);
-      const orderedTerminals = [...pending.values()].sort((left, right) => {
-        const distance = (terminal: Terminal): number => {
-          const stub = stubByTerminal.get(`${net.id}|${terminal.key}`)!;
-          const start = stub[stub.length - 1]!;
-          return Math.min(...treePoints.map((point) => Math.abs(start.x - point.x) + Math.abs(start.y - point.y)));
-        };
-        return distance(left) - distance(right) || lexical(left.key, right.key);
-      });
-      let selected: { terminal: Terminal; route: { path: Point[]; cost: number } } | null = null;
-      for (const terminal of orderedTerminals) {
+      const orderedTerminals = [...pending.values()].map((terminal) => {
+        const start = stubByTerminal.get(`${net.id}|${terminal.key}`)!.at(-1)!;
+        let distance = Infinity;
+        for (const point of treePoints) distance = Math.min(distance, Math.abs(start.x - point.x) + Math.abs(start.y - point.y));
+        return { terminal, distance };
+      }).sort((a, b) => a.distance - b.distance || lexical(a.terminal.key, b.terminal.key));
+      let selected: { terminal: Terminal; route: Point[] } | null = null;
+      for (const { terminal } of orderedTerminals) {
         const stub = stubByTerminal.get(`${net.id}|${terminal.key}`)!;
         const resolved = portMap.get(terminal.key)!;
         try {
-          const route = routePath(stub[stub.length - 1]!, resolved.port.escape, tree, net.id, placements, allowedByNet.get(net.id)!, allowedEdgesByNet.get(net.id)!, nodeOwners, keepoutOwners, edgeOwners, region, options, budget);
+          const route = routePath(stub.at(-1)!, resolved.port.escape, treePoints, net.id);
           selected = { terminal, route };
           break;
         } catch (error) {
@@ -1858,8 +1761,8 @@ function routePlacement(placements: LayoutComponentPlan[], nets: Net[], region: 
         }
       }
       if (!selected) throw new LayoutError("UNROUTABLE_NET", `No remaining terminal of net '${net.id}' can reach its routed tree`);
-      for (let index = 1; index < selected.route.path.length; index += 1) addUnit(selected.route.path[index - 1]!, selected.route.path[index]!, net.id);
-      for (const point of selected.route.path) tree.add(key(point));
+      for (let index = 1; index < selected.route.length; index += 1) addUnit(selected.route[index - 1]!, selected.route[index]!, net.id);
+      for (const point of selected.route) tree.add(key(point));
       for (const point of stubByTerminal.get(`${net.id}|${selected.terminal.key}`)!) tree.add(key(point));
       pending.delete(selected.terminal.key);
     }
@@ -1893,21 +1796,24 @@ function routePlacement(placements: LayoutComponentPlan[], nets: Net[], region: 
         let direction = portMap.get(feedback.sink.key)!.port.escape;
         const path = [current];
         for (const waypoint of waypoints) {
-          const leg = routePath(current, direction, new Set([key(waypoint)]), feedback.net.id, placements, allowedByNet.get(feedback.net.id)!, allowedEdgesByNet.get(feedback.net.id)!, nodeOwners, keepoutOwners, edgeOwners, region, options, budget);
-          path.push(...leg.path.slice(1));
+          const leg = routePath(current, direction, [waypoint], feedback.net.id);
+          if (leg.length === 1) continue;
+          path.push(...leg.slice(1));
           current = waypoint;
           const previous = path[path.length - 2]!;
           direction = current.x > previous.x ? "east" : current.x < previous.x ? "west" : current.y > previous.y ? "south" : "north";
         }
-        const finalLeg = routePath(current, direction, new Set(driverStub.map(key)), feedback.net.id, placements, allowedByNet.get(feedback.net.id)!, allowedEdgesByNet.get(feedback.net.id)!, nodeOwners, keepoutOwners, edgeOwners, region, options, budget);
-        feedbackPath = [...path, ...finalLeg.path.slice(1)];
+        const finalLeg = routePath(current, direction, driverStub, feedback.net.id);
+        feedbackPath = [...path, ...finalLeg.slice(1)];
         break;
       } catch (error) {
         if (!(error instanceof LayoutError) || (error.code !== "UNROUTABLE_NET" && error.code !== "SEARCH_LIMIT")) throw error;
         if (error.code === "SEARCH_LIMIT") throw error;
       }
     }
-    if (!feedbackPath) throw new LayoutError("UNROUTABLE_NET", `No exterior perimeter channel exists for feedback net '${feedback.net.id}'`);
+    // Keepouts or locked positions may block both preferred perimeter lanes.
+    // No feedback edges have been committed yet, so try the general router.
+    if (!feedbackPath) continue;
     const tree = new Set(driverStub.map(key));
     for (let index = 1; index < feedbackPath.length; index += 1) addUnit(feedbackPath[index - 1]!, feedbackPath[index]!, feedback.net.id);
     feedbackPath.forEach((point) => tree.add(key(point)));
@@ -2052,6 +1958,18 @@ function objective(placements: LayoutComponentPlan[], routing: RoutedLayout, con
 function validateFinalPlan(plan: Omit<LayoutPlan, "certificate">, nets: Net[], options: LayoutOptions): LayoutCertificate {
   if (plan.objective.crossings !== 0) throw new LayoutError("INTERNAL", "Final routing contains a crossing between different nets");
   if (plan.objective.overlap !== 0) throw new LayoutError("INTERNAL", "Final placement contains overlapping visible footprints");
+  for (const rect of options.wireObstacles ?? options.keepouts) {
+    if (!options.wireObstacles) for (const component of plan.components) {
+      if (rectsOverlap(component.footprint, rect, options.componentClearance)) {
+        throw new LayoutError("INTERNAL", `Component '${component.id}' violates keepout clearance`);
+      }
+    }
+    for (const wire of plan.wires) {
+      if (segmentIntersectsRectInterior(wire.from, wire.to, rect) || rectGap(segmentBounds(wire.from, wire.to), rect) < options.wireClearance) {
+        throw new LayoutError("INTERNAL", `Net '${wire.net}' violates keepout clearance`);
+      }
+    }
+  }
   let componentPairsChecked = 0;
   let minimumComponentGap = Number.POSITIVE_INFINITY;
   for (const component of plan.components) {
@@ -2129,13 +2047,14 @@ function validateFinalPlan(plan: Omit<LayoutPlan, "certificate">, nets: Net[], o
   let wireComponentPairsChecked = 0;
   let minimumWireComponentGap = Number.POSITIVE_INFINITY;
   for (const edge of expandedEdges) {
-    const wire: LayoutWirePlan = { net: edge.net, from: edge.a, to: edge.b };
+    const wireBounds = segmentBounds(edge.a, edge.b);
+    const id = edgeKey(edge.a, edge.b);
     for (const component of plan.components) {
       for (const obstacle of componentObstacles(component)) {
-        const permitted = obstacle === component.bounds && permittedPortEdges.has(`${edge.net}|${component.id}|${edgeKey(edge.a, edge.b)}`);
+        const permitted = obstacle === component.bounds && permittedPortEdges.has(`${edge.net}|${component.id}|${id}`);
         if (permitted) continue;
         wireComponentPairsChecked += 1;
-        const gap = rectGap(segmentBounds(wire.from, wire.to), obstacle);
+        const gap = rectGap(wireBounds, obstacle);
         minimumWireComponentGap = Math.min(minimumWireComponentGap, gap);
         if (gap < options.wireClearance || segmentIntersectsRectInterior(edge.a, edge.b, obstacle)) {
           throw new LayoutError("INTERNAL", `Net '${edge.net}' violates the visible-footprint clearance of component '${component.id}'`);
@@ -2187,6 +2106,7 @@ function validateFinalPlan(plan: Omit<LayoutPlan, "certificate">, nets: Net[], o
     netsAcyclic += 1;
   }
   return {
+    keepoutsChecked: (options.wireObstacles ?? options.keepouts).length,
     componentClearance: options.componentClearance,
     wireClearance: options.wireClearance,
     wireSpacing: options.wireSpacing,
@@ -2201,33 +2121,133 @@ function validateFinalPlan(plan: Omit<LayoutPlan, "certificate">, nets: Net[], o
   };
 }
 
-export function layoutGraph(input: LayoutGraphInput): LayoutPlan {
+export interface LayoutSymbol {
+  name: string;
+  bounds: Rect;
+  ports: Omit<PortGeometry, "escape" | "required">[];
+}
+
+function outward(p: Point, b: Rect): Facing {
+  const distances: Record<Facing, number> = {
+    west: Math.abs(p.x - b.left), east: Math.abs(p.x - b.right),
+    north: Math.abs(p.y - b.top), south: Math.abs(p.y - b.bottom),
+  };
+  return (Object.keys(distances) as Facing[]).sort((a,b) => distances[a] - distances[b])[0]!;
+}
+
+function resolveSymbol(input: LayoutComponentInput, symbols: LayoutSymbol[]): ResolvedComponent {
+  const symbol = symbols.find(s => s.name === input.name);
+  if (!symbol) throw new LayoutError("INVALID_GRAPH", "Unknown subcircuit " + input.name + ". Pass the project path.");
+  if (Object.keys(input.attributes ?? {}).length) throw new LayoutError("INVALID_ATTRIBUTE", "Only default subcircuit instances are supported");
+  const ids = new Set<string>();
+  const ports = symbol.ports.map(p => {
+    if (!p.id.trim() || ids.has(p.id)) throw new LayoutError("INVALID_GRAPH", input.name + " requires unique pin labels");
+    ids.add(p.id);
+    return { ...p, required:p.role === "sink", escape:outward(p.offset, symbol.bounds) };
+  });
+  return { ...input, geometry: { bounds:symbol.bounds, attributes:{}, ports } };
+}
+
+export interface ExistingEndpoint { component: string; port: number }
+export interface ExistingConnection { from: ExistingEndpoint; to: ExistingEndpoint }
+
+// Keep existing wires and nonparticipants out of placement. They obstruct
+// new routes, but may already touch the selected components at other ports.
+export function routeExisting(geometry: Geometry, edges: ExistingConnection[], region?: Rect) {
+  const selected = new Set(edges.flatMap(e => [e.from.component, e.to.component]));
+  const components: ResolvedComponent[] = [];
+  const obstacles = geometry.wires.map(w => segmentBounds(w.from,w.to));
+  const aliases = new Map<string,string>();
+  const occupied = new Map<string,number>();
+  for (const part of geometry.components) {
+    for (const p of part.ports) occupied.set(key(p.location), (occupied.get(key(p.location)) ?? 0) + 1);
+    if (!selected.has(part.id)) {
+      obstacles.push(part.visible);
+      for (const p of part.ports) obstacles.push(segmentBounds(p.location,p.location));
+      continue;
+    }
+    const id = "p" + components.length;
+    aliases.set(part.id,id);
+    const {x,y} = part.location;
+    const b = part.visible;
+    components.push({ id, name:part.name, anchor:part.location, library:"existing", geometry:{
+      attributes:{}, bounds:{left:b.left-x, right:b.right-x, top:b.top-y, bottom:b.bottom-y},
+      ports:part.ports.map(p => ({
+        id:String(p.index), offset:{x:p.location.x-x, y:p.location.y-y},
+        width:p.width, role:p.role === "driver" ? "driver" : "sink", required:false, escape:outward(p.location,part.bounds),
+      })),
+    }});
+  }
+  function endpoint(e: ExistingEndpoint) {
+    const part = geometry.components.find(c => c.id === e.component);
+    const p = part?.ports.find(port => port.index === e.port);
+    if (!p || !part) throw new LayoutError("INVALID_GRAPH", "Unknown native port " + e.component + ":" + e.port);
+    if (p.role === "bidirectional" || p.width < 1 || part.name === "Splitter" || part.name === "Tunnel")
+      throw new LayoutError("INVALID_GRAPH", "Choose a directional port with a known width");
+    if (occupied.get(key(p.location)) !== 1 || geometry.wires.some(w => rectGap(segmentBounds(w.from,w.to), segmentBounds(p.location,p.location)) === 0))
+      throw new LayoutError("INVALID_GRAPH", "Port already connected at " + key(p.location));
+    return {component: aliases.get(e.component)!, port:String(e.port)};
+  }
+  const connections = edges.map(e => ({from:endpoint(e.from), to:endpoint(e.to)}));
+  const options = normalizedOptions({componentClearance:0});
+  options.wireObstacles = obstacles;
+  const layout = planResolved({components, connections, region}, components, options);
+  return { layout, componentIds: Object.fromEntries([...aliases].map(([id,alias]) => [alias,id])) };
+}
+
+export function layoutGraph(input: LayoutGraphInput, symbols: LayoutSymbol[] = []): LayoutPlan {
+  const components = input.components.map(c => c.library === "subcircuit" ? resolveSymbol(c,symbols) : resolveComponent(c));
+  return planResolved(input, components, normalizedOptions(input.options));
+}
+
+function planResolved(input: LayoutGraphInput, components: ResolvedComponent[], options: LayoutOptions): LayoutPlan {
   if (input.components.length < 2 || input.components.length > 64) throw new LayoutError("INVALID_GRAPH", "Layout requires between 2 and 64 components");
   if (input.connections.length < 1 || input.connections.length > 128) throw new LayoutError("INVALID_GRAPH", "Layout requires between 1 and 128 connections");
-  const options = normalizedOptions(input.options);
-  const components = input.components.map(resolveComponent).sort((left, right) => lexical(left.id, right.id));
+  components.sort((left, right) => lexical(left.id, right.id));
   const normalizedConnections = [...input.connections].sort((left, right) => lexical(
     `${left.net ?? ""}|${terminalKey(left.from)}|${terminalKey(left.to)}`,
     `${right.net ?? ""}|${terminalKey(right.from)}|${terminalKey(right.to)}`,
   ));
-  const { nets } = validateGraph(components, normalizedConnections);
+  const { nets } = validateGraph(components, normalizedConnections, !!options.wireObstacles);
   const sccOutgoing = directedAdjacency(components, nets).outgoing;
   const hasCyclicScc = stronglyConnectedComponents(components.map((component) => component.id), sccOutgoing).some((members) => isCyclicScc(members, sccOutgoing));
-  const region = validateRegion(input.region ?? automaticRegion(components, nets, options), options.grid);
+  const canvas = input.region ?? (options.wireObstacles
+    ? expanded(unionRects(components.map(c => absoluteRect(c.anchor!, c.geometry.bounds))), 200)
+    : automaticRegion(components, nets, options));
+  for (const component of components) {
+    if (!component.anchor) continue;
+    if (![component.anchor.x, component.anchor.y].every((n) => Number.isInteger(n) && Math.abs(n) <= 1_000_000 && onGrid(n, options.grid))) {
+      throw new LayoutError("INVALID_GRAPH", `Fixed anchor for '${component.id}' must be on the ${options.grid}-unit grid`);
+    }
+    if (!input.region) {
+      const box = expanded(absoluteRect(component.anchor, component.geometry.footprint ?? component.geometry.bounds), options.componentClearance);
+      canvas.left = Math.min(canvas.left, box.left);
+      canvas.top = Math.min(canvas.top, box.top);
+      canvas.right = Math.max(canvas.right, box.right);
+      canvas.bottom = Math.max(canvas.bottom, box.bottom);
+    }
+  }
+  const region = validateRegion(canvas, options.grid);
   let best: LayoutPlan | null = null;
   let candidatesEvaluated = 0;
   let routingAttempts = 0;
   const failures: string[] = [];
   const placementSignatures = new Set<string>();
   const routeSignatures = new Set<string>();
+  // Route simple output nets before shared inputs on a second attempt.
+  // Keep the south-first fanout order available for control-heavy designs.
+  const hasSouth = nets.some((net) => net.sinks.some((sink) => sink.port.escape === "south"));
+  const hasFanout = nets.some((net) => net.sinks.length > 1);
+  const variants = nets.length === 1 ? [0] : hasCyclicScc ? [0, 1, 2, 3] : hasSouth && hasFanout ? [0, 1, 3] : [0, 1];
   const scales = [1, 1.25, 1.5, 1.75];
-  for (let candidate = 0; candidate < options.maxCandidates; candidate += 1) {
+  const candidateLimit = components.every((component) => component.anchor) ? 1 : options.maxCandidates;
+  for (let candidate = 0; candidate < candidateLimit; candidate += 1) {
     try {
       const placements = placeComponents(components, nets, region, options, candidate, scales[Math.floor(candidate / 3) % scales.length]!);
       const placementSignature = JSON.stringify(placements.map((component) => [component.id, component.anchor]));
       if (placementSignatures.has(placementSignature)) continue;
       placementSignatures.add(placementSignature);
-      for (const routingVariant of nets.length > 1 ? (hasCyclicScc ? [0, 1, 2, 3] : [0, 3]) : [0]) {
+      for (const routingVariant of variants) {
         routingAttempts += 1;
         try {
           const routing = routePlacement(placements, nets, region, options, routingVariant, { used: 0, limit: options.maxAStarStates });
@@ -2261,8 +2281,6 @@ export function layoutGraph(input: LayoutGraphInput): LayoutPlan {
   if (!best) throw new LayoutError("NO_FEASIBLE_LAYOUT", failures[0] ?? "No placement and routing candidate satisfied the constraints");
   best.candidatesEvaluated = candidatesEvaluated;
   best.routingAttempts = routingAttempts;
-  const { certificate: _certificate, ...bestBase } = best;
-  best.certificate = validateFinalPlan(bestBase, nets, options);
   return best;
 }
 

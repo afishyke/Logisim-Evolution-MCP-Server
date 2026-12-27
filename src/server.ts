@@ -1,7 +1,9 @@
+import { analyzeNets } from "./electrical.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { type LayoutGraphInput } from "./layout.js";
 import { LogisimService } from "./logisim.js";
 
 const projectPath = z.string().min(1).max(4096).describe(".circ path, absolute or relative to LOGISIM_WORKSPACE");
@@ -36,7 +38,9 @@ const layoutWeights = z.object({
   alignment: z.number().min(0).max(1_000_000).optional(),
   congestion: z.number().min(0).max(1_000_000).optional(),
 }).strict().optional();
+const rectangle = z.object({ left: coordinate, top: coordinate, right: coordinate, bottom: coordinate }).strict();
 const layoutOptions = z.object({
+  keepouts: z.array(rectangle).max(64).optional().describe("Reserve rectangles for empty space. Component and wire clearances also apply around each rectangle."),
   grid: z.number().int().min(5).max(100).optional(),
   component_clearance: z.number().int().min(0).max(500).optional(),
   wire_clearance: z.number().int().min(0).max(200).optional(),
@@ -51,10 +55,10 @@ const layoutOptions = z.object({
   max_astar_states: z.number().int().min(1000).max(1_000_000).optional(),
   weights: layoutWeights,
 }).strict().optional();
-const layoutGraphSchema = z.object({
-  path: projectPath,
-  circuit: circuitName,
+const previewSchema = z.object({
+  path: projectPath.optional().describe("Required for library=subcircuit, using pin labels as port names"),
   components: z.array(z.object({
+    anchor: z.object({ x: coordinate, y: coordinate }).strict().optional().describe("Exact on-grid Logisim loc. Omit to let the router place this component."),
     id: z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/),
     library: z.string().min(1).max(100),
     name: z.string().min(1).max(200),
@@ -65,10 +69,36 @@ const layoutGraphSchema = z.object({
     to: layoutEndpoint,
     net: z.string().regex(/^[A-Za-z_][A-Za-z0-9_.:-]{0,99}$/).optional(),
   }).strict()).min(1).max(128),
-  region: z.object({ left: coordinate, top: coordinate, right: coordinate, bottom: coordinate }).strict().optional(),
+  region: rectangle.optional(),
   options: layoutOptions,
 }).strict();
+const layoutGraphSchema = previewSchema.extend({ path: projectPath, circuit: circuitName });
 type LayoutGraphToolInput = z.infer<typeof layoutGraphSchema>;
+type PreviewInput = z.infer<typeof previewSchema>;
+
+function layoutRequest({ components, connections, region, options }: PreviewInput): LayoutGraphInput {
+  return {
+    components,
+    connections,
+    region,
+    options: options ? {
+      keepouts: options.keepouts,
+      grid: options.grid,
+      componentClearance: options.component_clearance,
+      wireClearance: options.wire_clearance,
+      wireSpacing: options.wire_spacing,
+      layerSpacing: options.layer_spacing,
+      rowSpacing: options.row_spacing,
+      minimumDistance: options.minimum_distance,
+      maximumDistance: options.maximum_distance,
+      congestionRegionSize: options.congestion_region_size,
+      congestionLimit: options.congestion_limit,
+      maxCandidates: options.max_candidates,
+      maxAStarStates: options.max_astar_states,
+      weights: options.weights,
+    } : undefined,
+  };
+}
 
 function response(payload: unknown) {
   const structured = payload as Record<string, unknown>;
@@ -85,7 +115,7 @@ function annotations(readOnly: boolean, destructive = false): ToolAnnotations {
 }
 
 export class LogisimMcpServer {
-  private readonly server = new McpServer({ name: "logisim-evolution-mcp-server", version: "0.4.0" });
+  private readonly server = new McpServer({ name: "logisim-evolution-mcp-server", version: "0.5.0" });
 
   constructor(readonly service = new LogisimService()) {
     this.registerTools();
@@ -111,6 +141,88 @@ export class LogisimMcpServer {
   }
 
   private registerTools(): void {
+    const session = z.string().uuid();
+    const signal = z.string().min(1).max(256);
+    const scope = z.string().max(512).optional();
+    const values = z.record(signal, z.string().regex(/^[01]{1,64}$/));
+    const analysis = z.object({
+      path: projectPath, circuit: circuitName.optional(), details: z.enum(["summary","nets","geometry","all"]).optional(),
+    }).strict();
+    this.tool<z.infer<typeof analysis>>("logisim_analyze_circuit", {
+      description: "Check project-wide width errors and selected-circuit connectivity. Use details=geometry for native component IDs, bounds, ports, widths and wires, nets for driver/sink lists, all for both. Floating ports and driver counts are advisory.",
+      inputSchema: analysis, annotations: annotations(true),
+    }, async ({path, circuit, details}) => {
+      const {geometry, issues} = await this.service.inspectElectrical(path, circuit);
+      const {nets, warnings} = analyzeNets(geometry);
+      return {circuit:geometry.circuit, issues, componentCount:geometry.components.length, wireCount:geometry.wires.length,
+        netCount:nets.length, warnings: warnings.map(w => ({...w, connections:nets[w.net]})),
+        ...(details === "all" || details === "nets" ? {nets} : {}),
+        ...(details === "all" || details === "geometry" ? {geometry} : {})};
+    });
+
+    this.tool<{path:string}>("logisim_describe_subcircuits", {
+      description: "Measure project symbols, pin labels, widths, and port offsets for library=subcircuit in preview_layout or layout_graph.",
+      inputSchema: z.object({path:projectPath}).strict(), annotations: annotations(true),
+    }, async ({path}) => ({symbols:await this.service.describeSubcircuits(path)}));
+
+    const port = z.object({component:signal,port:z.number().int().nonnegative()}).strict();
+    const route = z.object({path:projectPath, circuit:circuitName, region:rectangle.optional(),
+      connections:z.array(z.object({from:port,to:port}).strict()).min(1).max(128),
+    }).strict();
+    this.tool<z.infer<typeof route>>("logisim_preview_route", {
+      description: "Plan new wires around an existing schematic. Use unused directional component IDs and numeric port indexes from logisim_analyze_circuit with details=geometry. Existing parts and wires stay fixed.",
+      inputSchema:route, annotations:annotations(true),
+    }, async ({path,circuit,connections,region}) => this.service.routeExisting(path,circuit,connections,region));
+
+    this.tool<z.infer<typeof route>>("logisim_route_existing", {
+      description: "Route and append wires between unused directional ports in a populated circuit. Recomputes logisim_preview_route under the project lock. Only new wires are added.",
+      inputSchema:route, annotations:annotations(false),
+    }, async ({path,circuit,connections,region}) => this.service.routeExisting(path,circuit,connections,region,true));
+
+    const open = z.object({path:projectPath, circuit:circuitName.optional()}).strict();
+    this.tool<z.infer<typeof open>>("logisim_simulation_open", {
+      description: "Start a private Logisim simulation of the saved main or named circuit at cycle zero. Retain the session UUID for stepping, rendering and memory. Close it when finished.",
+      inputSchema: open, annotations: annotations(false),
+    }, async ({path,circuit}) => this.service.openSimulation(path,circuit));
+
+    const step = z.object({
+      session, clock:signal.optional().describe("Optional one-bit root input pin to pulse low-high-low. Otherwise advance native clocks by two ticks per cycle."),
+      watch:z.array(signal).max(64).optional().describe("Pin labels or component IDs with optional scope and port, e.g. Engine/PC or Engine/Register@220,920:0. Default is up to 64 root pins."),
+      until:values.optional().describe("Stop after the first sample matching all signals. Missing the breakpoint fails the run."),
+      steps:z.array(z.object({inputs:values.optional(), cycles:z.number().int().min(0).max(4096).optional(), expect:values.optional()}).strict()).min(1).max(512),
+    }).strict();
+    this.tool<z.infer<typeof step>>("logisim_simulation_step", {
+      description: "Set root input pins using full-width binary strings, sample each cycle, check expect at each step end and return a trace. Zero or omitted cycles settles once. State persists. Inspect passed and failures. Invalid signal requests close the session.",
+      inputSchema: step, annotations: annotations(false),
+    }, async ({session,...options}) => this.service.trace(session,options));
+
+    const memory = z.object({session, scope, component:signal, offset:z.number().int().min(0).max(2147483647).optional(), count:z.number().int().min(1).max(1024).optional()}).strict();
+    this.tool<z.infer<typeof memory>>("logisim_simulation_memory", {
+      description: "Read binary words from a live RAM or ROM by instance ID, unique label or unique type. Optional scope is a slash-separated subcircuit path.",
+      inputSchema: memory, annotations: annotations(true),
+    }, async ({session,component,scope,offset,count}) => this.service.readMemory(session,component,scope,offset,count));
+
+    const loadMemory = memory.omit({count:true}).extend({words:z.array(z.string().regex(/^[01]{1,64}$/)).min(1).max(4096)});
+    this.tool<z.infer<typeof loadMemory>>("logisim_simulation_load_memory", {
+      description: "Load binary RAM or ROM words in the private simulation only. The saved project stays unchanged. Use full-width binary words. A ROM definition can be shared by instances in this session.",
+      inputSchema: loadMemory, annotations: annotations(false),
+    }, async ({session,component,words,scope,offset}) => this.service.loadMemory(session,component,words,scope,offset));
+
+    this.server.registerTool("logisim_render", {
+      description: "Render the current simulation state as a Logisim PNG. Optional scope selects a nested instance such as Engine/DataBank.",
+      inputSchema: z.object({session,scope,width:z.number().int().min(256).max(2400).optional()}).strict(), annotations: annotations(true),
+    }, async ({session,scope,width}) => {
+      try {
+        const {png,...info} = await this.service.render(session,scope,width);
+        return {content:[{type:"image" as const,mimeType:"image/png",data:png}],structuredContent:info};
+      } catch (error) { return failure(error); }
+    });
+
+    this.tool<{session:string}>("logisim_simulation_close", {
+      description: "Release a private simulation and its register, RAM and clock state.",
+      inputSchema: z.object({session}).strict(), annotations: annotations(false),
+    }, async ({session}) => this.service.closeSimulation(session));
+
     this.tool<Record<string, never>>(
       "logisim_get_status",
       { title: "Get Logisim Status", description: "Get the installed Logisim-evolution version, configured workspace, write-validation setting, and running Logisim processes.", inputSchema: z.object({}), annotations: annotations(true) },
@@ -228,39 +340,31 @@ export class LogisimMcpServer {
       ),
     );
 
+    this.tool<PreviewInput>(
+      "logisim_preview_layout",
+      {
+        title: "Preview Logisim Layout",
+        description: "Plan placement and orthogonal routing in memory. Optional component anchors lock positions and options.keepouts reserve rectangles. Returns geometry, score and clearance certificate without writing files. Supply path for library=subcircuit. Use the same graph with logisim_layout_graph to save.",
+        inputSchema: previewSchema,
+        annotations: annotations(true),
+      },
+      async (graph) => ({ layout: await this.service.previewLayout(layoutRequest(graph),graph.path) }),
+    );
+
     this.tool<LayoutGraphToolInput>(
       "logisim_layout_graph",
       {
         title: "Layout and Build Logisim Graph",
-        description: "Atomically populate an empty circuit from semantic components and directed connections. Every returned plan carries an independently recomputed geometric certificate covering visible component footprints, component and wire clearances, wire spacing, region and grid containment, exact directional port escapes, crossing-free orthogonal routing, and acyclic connected net trees; infeasible graphs fail without writing XML.",
+        description: "Atomically populate an empty circuit from semantic components and directed connections. Supports fixed anchors and options.keepouts as in logisim_preview_layout. Every returned plan carries an independently recomputed geometric certificate covering visible component footprints, component and wire clearances, wire spacing, region and grid containment, exact directional port escapes, crossing-free orthogonal routing, and acyclic connected net trees; infeasible graphs fail without writing XML.",
         inputSchema: layoutGraphSchema,
         annotations: annotations(false),
       },
-      async ({ path, circuit, components, connections, region, options }) => await this.service.layoutGraph(path, circuit, {
-        components,
-        connections,
-        region,
-        options: options ? {
-          grid: options.grid,
-          componentClearance: options.component_clearance,
-          wireClearance: options.wire_clearance,
-          wireSpacing: options.wire_spacing,
-          layerSpacing: options.layer_spacing,
-          rowSpacing: options.row_spacing,
-          minimumDistance: options.minimum_distance,
-          maximumDistance: options.maximum_distance,
-          congestionRegionSize: options.congestion_region_size,
-          congestionLimit: options.congestion_limit,
-          maxCandidates: options.max_candidates,
-          maxAStarStates: options.max_astar_states,
-          weights: options.weights,
-        } : undefined,
-      }),
+      async ({ path, circuit, ...graph }) => await this.service.layoutGraph(path, circuit, layoutRequest(graph)),
     );
 
     this.tool<{ path: string; timeout_ms: number }>(
       "logisim_validate_project",
-      { title: "Validate Logisim Project", description: "Ask the installed Logisim-evolution CLI to load the project headlessly and report component statistics or load errors.", inputSchema: z.object({ path: projectPath, timeout_ms: timeoutMs }), annotations: annotations(true) },
+      { title: "Validate Logisim Project", description: "Load and normalize in Logisim. The native engine also checks every circuit for electrical width conflicts.", inputSchema: z.object({ path: projectPath, timeout_ms: timeoutMs }), annotations: annotations(true) },
       async ({ path, timeout_ms }) => await this.service.validateProject(path, timeout_ms),
     );
 

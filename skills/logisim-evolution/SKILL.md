@@ -1,20 +1,16 @@
 ---
 name: logisim-evolution
-description: Use this skill whenever a user asks to create, inspect, edit, wire, validate, simulate, test, convert, save, or open a Logisim or Logisim-evolution .circ project. It guides agents to use the logisim_* MCP tools safely and to verify circuit behavior before launching the GUI.
-compatibility: Requires the logisim MCP server and Logisim-evolution 4.0.0 or a compatible release.
+description: Create, inspect, edit, copy, convert or open saved Logisim-evolution .circ projects using the local Logisim MCP server.
 ---
 
 # Logisim-evolution MCP
 
-Use the `logisim_*` MCP tools for saved Logisim-evolution projects. Do not
-claim an operation used MCP if the tools were unavailable. If a newly installed
-server is not visible, ask the user to restart OpenCode instead of importing
-the server's internal JavaScript classes or editing `.circ` XML directly.
+Use the `logisim_*` MCP tools for saved projects with Logisim-evolution 4.0.0 or a compatible release. The server works on the saved file. Reopen a project to see external edits.
 
 ## Standard Workflow
 
 1. Call `logisim_get_status` before the first operation. Confirm the executable,
-   workspace root, version, and write-validation setting.
+   workspace root, version, validationEngine and write-validation setting.
 2. Resolve the project path with `logisim_list_projects` when the user did not
    give an exact path. Keep every path inside the configured workspace.
 3. When a working source circuit already exists, prefer
@@ -54,7 +50,12 @@ the server's internal JavaScript classes or editing `.circ` XML directly.
 | Remove a component | `logisim_remove_component` |
 | Add or remove wire segments | `logisim_add_wire`, `logisim_remove_wire` |
 | Add or replace arrays in one transaction | `logisim_apply_batch` |
+| Check a graph in memory without creating a project | `logisim_preview_layout` |
 | Place and route a complete new graph atomically | `logisim_layout_graph` |
+| Inspect measured ports, width errors and advisory net diagnostics | `logisim_analyze_circuit` |
+| Resolve hierarchical symbols | `logisim_describe_subcircuits` |
+| Add wires between free ports in a populated circuit | `logisim_preview_route`, `logisim_route_existing` |
+| Debug registers, RAM and clocked logic | `logisim_simulation_open`, `logisim_simulation_step`, `logisim_simulation_memory`, `logisim_simulation_load_memory`, `logisim_render`, `logisim_simulation_close` |
 | Check that Logisim can load the file | `logisim_validate_project` |
 | Enumerate small combinational circuits | `logisim_truth_table` |
 | Assert labeled input/output cases | `logisim_test_vector` |
@@ -97,6 +98,9 @@ wire calls because `logisim_add_wire` rejects diagonal segments.
 
 ## Automatic Layout
 
+For locked positions or reserved space, use `logisim_preview_layout` with
+component `anchor` coordinates and `options.keepouts` rectangles. See the
+`logisim-routing` skill for an example and routing diagnostics.
 Use `logisim_layout_graph` only on an empty circuit. The operation refuses a
 non-empty target so it cannot silently replace an existing design. It performs
 one locked transaction and creates one backup; no partial layout is saved when
@@ -110,6 +114,15 @@ Supported semantic ports:
 | AND/OR/XOR/NAND/NOR/XNOR Gate | `in0` through `inN`, `out` |
 | `NOT Gate`, `Buffer` | `in`, `out` |
 | Arithmetic `Adder` | `a`, `b`, `sum`, `cin`, `cout` |
+| `Bit Extender` | `in`, `out` |
+| `Multiplexer` | `in0` onward, `select`, optional `enable`, `out` |
+| `Decoder` | `select`, `enable` when present, `out0` onward |
+| `BitSelector` | `data`, `select`, `out` |
+| `Subtractor` | `a`, `b`, `bin`, `difference`, `bout` |
+| `Comparator` | `a`, `b`, `gt`, `eq`, `lt` |
+| `ROM` | `address`, `data` |
+| `RAM` | `address`, `store`, `load`, `clock`, `in`, `out` |
+| `Hex Digit Display` | `data`, `point` when present |
 | Wiring `Clock` | `out` |
 | Memory `D Flip-Flop` | `d`, `clock`, `q`, `notq`, `reset`, `preset` |
 | Memory `Register` | `d`, `clock`, `q`, `clear`, `enable` |
@@ -215,6 +228,7 @@ built-in or copied circuit content.
 
 ## Test Vectors
 
+See the `logisim-testing` skill for coverage and failure diagnosis.
 Create test vectors as workspace-relative text files. The first non-comment
 line names Pin labels. Add `[width]` for buses:
 

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { promisify } from "node:util";
 import { LogisimService } from "./logisim.js";
+import type { LayoutGraphInput } from "./layout.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -460,4 +461,36 @@ test("rejects malformed XML instead of repairing parser warnings", async () => {
   await service.initialize();
   await writeFile(join(workspace, "bad.circ"), "<?xml version=\"1.0\"?><project><circuit name=main/></project>", "utf8");
   await assert.rejects(service.inspectProject("bad.circ"), /Invalid Logisim XML/);
+});
+
+test("leaves an impossible layout untouched and round-trips a certified detour", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "logisim-mcp-detour-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const service = new LogisimService({ workspaceRoot: workspace });
+  await service.initialize();
+  const file = "detour.circ";
+  const path = join(workspace, file);
+  await service.createProject(file, "main");
+  const before = await readFile(path);
+  const graph: LayoutGraphInput = {
+    components: [
+      { id: "A", library: "0", name: "Pin", anchor: { x: 150, y: 120 }, attributes: { label: "A" } },
+      { id: "Y", library: "0", name: "Pin", anchor: { x: 420, y: 120 }, attributes: { type: "output", label: "Y" } },
+    ],
+    connections: [{ from: { component: "A", port: "port" }, to: { component: "Y", port: "port" } }],
+    region: { left: 20, top: 20, right: 560, bottom: 320 },
+  };
+  const wall = { left: 200, top: 20, right: 320, bottom: 320 };
+  await assert.rejects(service.layoutGraph(file, "main", { ...graph, options: { keepouts: [wall] } }), /NO_FEASIBLE_LAYOUT/);
+  assert.deepEqual(await readFile(path), before);
+  const result = await service.layoutGraph(file, "main", {
+    ...graph, options: { keepouts: [{ ...wall, top: 80, bottom: 160 }] },
+  });
+  assert.equal(result.validation?.exitCode, 0);
+  assert.equal(result.layout.certificate.keepoutsChecked, 1);
+  assert.deepEqual(await readFile(result.backupPath), before);
+  await writeFile(join(workspace, "pins.txt"), "A Y\n0 0\n1 1\n");
+  const vector = await service.testVector(file, "main", "pins.txt");
+  assert.equal(vector.passed, 2);
+  assert.equal(vector.failed, 0);
 });

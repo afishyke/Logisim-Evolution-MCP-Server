@@ -2,42 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { LayoutError, describeLayoutComponent, layoutGraph, layoutInternals, listLayoutComponents } from "./layout.js";
 import type { LayoutGraphInput } from "./layout.js";
-
-const andGraph: LayoutGraphInput = {
-  components: [
-    { id: "A", library: "0", name: "Pin", attributes: { label: "A" } },
-    { id: "B", library: "0", name: "Pin", attributes: { label: "B" } },
-    { id: "gate", library: "1", name: "AND Gate" },
-    { id: "Y", library: "0", name: "Pin", attributes: { label: "Y", type: "output", facing: "west" } },
-  ],
-  connections: [
-    { from: { component: "A", port: "port" }, to: { component: "gate", port: "in0" } },
-    { from: { component: "B", port: "port" }, to: { component: "gate", port: "in1" } },
-    { from: { component: "gate", port: "out" }, to: { component: "Y", port: "port" } },
-  ],
-};
-
-const ringGraph: LayoutGraphInput = {
-  components: [
-    { id: "CLK", library: "0", name: "Clock" },
-    { id: "RST", library: "0", name: "Pin" },
-    ...["FF0", "FF1", "FF2"].map((id) => ({ id, library: "4", name: "D Flip-Flop" })),
-    ...["Q0", "Q1", "Q2"].map((id) => ({ id, library: "0", name: "Pin", attributes: { type: "output" } })),
-  ],
-  connections: [
-    ...["FF0", "FF1", "FF2"].map((component) => ({ net: "clock", from: { component: "CLK", port: "out" }, to: { component, port: "clock" } })),
-    { net: "reset_init", from: { component: "RST", port: "port" }, to: { component: "FF0", port: "preset" } },
-    { net: "reset_init", from: { component: "RST", port: "port" }, to: { component: "FF1", port: "reset" } },
-    { net: "reset_init", from: { component: "RST", port: "port" }, to: { component: "FF2", port: "reset" } },
-    ...[0, 1, 2].flatMap((index) => {
-      const next = (index + 1) % 3;
-      return [
-        { net: `q${index}`, from: { component: `FF${index}`, port: "q" }, to: { component: `FF${next}`, port: "d" } },
-        { net: `q${index}`, from: { component: `FF${index}`, port: "q" }, to: { component: `Q${index}`, port: "port" } },
-      ];
-    }),
-  ],
-};
+import { andGraph, ringGraph } from "./layout-fixtures.js";
 
 test("rotates verified gate geometry and semantic ports", () => {
   const component = layoutInternals.resolveComponent({ id: "gate", library: "1", name: "AND Gate", attributes: { facing: "south" } });
@@ -422,6 +387,8 @@ test("classifies and certifies a singleton feedback SCC", () => {
       { net: "loop", from: { component: "loop", port: "out" }, to: { component: "tap", port: "port" } },
     ],
   };
+  const compact = layoutGraph({ ...graph, region: { left: 20, top: 20, right: 320, bottom: 180 } });
+  assert.equal(compact.certificate.netsConnected, 1);
   const plan = layoutGraph(graph);
   assert.deepEqual(plan, layoutGraph({ components: [...graph.components].reverse(), connections: [...graph.connections].reverse() }));
   assert.equal(plan.certificate.netsConnected, 1);
@@ -495,4 +462,81 @@ test("rejects unsupported component geometry instead of guessing", () => {
     }),
     (error: unknown) => error instanceof LayoutError && error.code === "UNSUPPORTED_COMPONENT",
   );
+});
+
+const lockedPins: LayoutGraphInput = {
+  components: [
+    { id: "A", name: "Pin", library: "0", anchor: { x: 100, y: 120 } },
+    { id: "Y", name: "Pin", library: "0", attributes: { type: "output" }, anchor: { x: 420, y: 120 } },
+  ],
+  connections: [{ from: { component: "A", port: "port" }, to: { component: "Y", port: "port" } }],
+  region: { left: 9, top: -7, right: 509, bottom: 249 },
+};
+
+test("keeps fixed pins in place and certifies a detour around a reserved area", () => {
+  const keepout = { left: 200, top: 80, right: 320, bottom: 160 };
+  const plan = layoutGraph({ ...lockedPins, options: { keepouts: [keepout] } });
+  assert.deepEqual(plan.components.map((c) => c.anchor), lockedPins.components.map((c) => c.anchor));
+  assert.equal(plan.certificate.keepoutsChecked, 1);
+  assert.equal(plan.objective.length, 420);
+  assert.equal(plan.objective.crossings, 0);
+  for (const wire of plan.wires) {
+    assert.equal(layoutInternals.segmentIntersectsRectInterior(wire.from, wire.to, { left: 190, top: 70, right: 330, bottom: 170 }), false);
+  }
+});
+
+test("blocks thin obstacles between grid points and respects region walls", () => {
+  const slit = { left: 201, top: 109, right: 203, bottom: 131 };
+  const plan = layoutGraph({ ...lockedPins, options: { keepouts: [slit], wireClearance: 0 } });
+  assert.equal(plan.objective.length, 360);
+  assert.ok(plan.wires.every((wire) => !layoutInternals.segmentIntersectsRectInterior(wire.from, wire.to, slit)));
+  assert.throws(() => layoutGraph({ ...lockedPins, options: {
+    wireClearance: 0, keepouts: [{ ...slit, top: -10, bottom: 250 }],
+  } }), /NO_FEASIBLE_LAYOUT/);
+});
+
+test("moves a free component away from keepouts and preserves the fixed output", () => {
+  const components = andGraph.components.map((c) => c.id === "Y" ? { ...c, anchor: { x: 450, y: 90 } } : c);
+  const keepout = { left: 200, top: 65, right: 250, bottom: 115 };
+  const plan = layoutGraph({ ...andGraph, components, options: { keepouts: [keepout] } });
+  const gate = plan.components.find((c) => c.id === "gate")!.footprint;
+  assert.ok(gate.right <= 170 || gate.left >= 280 || gate.top >= 145 || gate.bottom <= 35);
+  assert.deepEqual(plan.components.find((c) => c.id === "Y")!.anchor, { x: 450, y: 90 });
+  assert.equal(plan.certificate.netsConnected, 3);
+});
+
+test("rejects illegal anchors, keepouts, and blocked port escapes", () => {
+  const graph = structuredClone(lockedPins);
+  graph.components[0]!.anchor!.x++;
+  assert.throws(() => layoutGraph(graph), /Fixed anchor/);
+  const keepout = { left: 90, top: 100, right: 110, bottom: 140 };
+  assert.throws(() => layoutGraph({ ...lockedPins, options: { keepouts: [keepout] } }), /keepout clearance/);
+  assert.throws(() => layoutGraph({ ...lockedPins, options: { keepouts: [{ ...keepout, right: 89 }] } }), /positive width/);
+  assert.throws(() => layoutGraph({ ...lockedPins, options: {
+    componentClearance: 0, keepouts: [{ ...keepout, left: 106 }],
+  } }), /Escape.*keepout/);
+});
+
+test("routes a shared-input half adder without trapping the output pins", () => {
+  const plan = layoutGraph({
+    components: [
+      ...["A", "B"].map((id) => ({ id, library: "0", name: "Pin", attributes: { label: id } })),
+      { id: "X", library: "1", name: "XOR Gate" },
+      { id: "G", library: "1", name: "AND Gate" },
+      ...["S", "C"].map((id) => ({ id, library: "0", name: "Pin", attributes: { type: "output", label: id } })),
+    ],
+    connections: ["G", "X"].flatMap((component) => [
+      { from: { component: "A", port: "port" }, to: { component, port: "in0" } },
+      { from: { component: "B", port: "port" }, to: { component, port: "in1" } },
+      { from: { component, port: "out" }, to: { component: component === "X" ? "S" : "C", port: "port" } },
+    ]),
+  });
+  assert.equal(plan.certificate.netsConnected, 4);
+  assert.equal(plan.certificate.netsAcyclic, 4);
+  assert.equal(plan.objective.crossings, 0);
+});
+
+test("routes feedback under a reduced search budget and stops at the hard limit", () => {
+  assert.equal(layoutGraph({ ...ringGraph, options: { maxAStarStates: 30_000 } }).certificate.netsConnected, 5);
+  assert.throws(() => layoutGraph({ ...ringGraph, options: { maxAStarStates: 1_000 } }), /SEARCH_LIMIT/);
 });
