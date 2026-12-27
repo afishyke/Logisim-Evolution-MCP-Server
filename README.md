@@ -3,14 +3,16 @@
 A local Model Context Protocol (MCP) server for working with saved
 Logisim-evolution `.circ` projects. It provides structured project inspection,
 guarded edits, validation, circuit analysis, test execution, format conversion,
-and GUI launch.
+and GUI launch. It also places and routes circuits, checks electrical widths,
+and provides a stateful debugger for saved designs.
 
 ## Requirements
 
 - Node.js 22 or later
 - Java 21 or later with source-file support and the Logisim-evolution 4.0.0
   all-in-one JAR for the native tools
-- Logisim-evolution 4.0.0 or a compatible release
+- Logisim-evolution 4.0.0. The native worker and component geometry were
+  verified with this version. Other versions have not been verified.
 - GNU coreutils `cp` at `/usr/bin/cp` on Linux, used to preserve metadata during
   atomic file replacement
 
@@ -22,7 +24,9 @@ variables below.
 ## Install and build
 
 ```bash
-npm install
+git clone https://github.com/afishyke/Logisim-Evolution-MCP-Server.git
+cd Logisim-Evolution-MCP-Server
+npm ci
 npm run build
 ```
 
@@ -45,7 +49,28 @@ ln -s -t "$HOME/.agents/skills" "$PWD"/skills/logisim-*
 ## MCP configuration
 
 Build the project before configuring the client. Replace the placeholder paths
-with locations on the machine running the server.
+with locations on the machine running the server. The server communicates over
+standard input and output.
+
+### Codex
+
+Run the following from the repository directory, using an existing workspace
+folder containing your `.circ` projects. Set `LOGISIM_JAR` as well if the JAR
+is installed outside its default location.
+
+```bash
+codex mcp add logisim \
+  --env "LOGISIM_WORKSPACE=$HOME" \
+  -- node "$PWD/dist/index.js"
+```
+
+Use `codex mcp get logisim` to inspect the registration. If Logisim is installed
+at a different launcher path, add `--env "LOGISIM_EXECUTABLE=/path/to/logisim-evolution"`
+before `--`. The configured workspace defaults to your home directory if omitted.
+
+### OpenCode
+
+The following example uses OpenCode's local MCP configuration format.
 
 ```json
 {
@@ -96,6 +121,12 @@ The server exposes these tool groups:
 - **Automatic layout:** `logisim_preview_layout` plans a graph in memory.
   `logisim_layout_graph` places and routes the same graph in an empty circuit.
   Both return the layout and a geometry certificate.
+- **Existing circuits:** `logisim_analyze_circuit`,
+  `logisim_describe_subcircuits`, `logisim_preview_route`, and
+  `logisim_route_existing`.
+- **Stateful debugging:** `logisim_simulation_open`, `logisim_simulation_step`,
+  `logisim_simulation_memory`, `logisim_simulation_load_memory`,
+  `logisim_render`, and `logisim_simulation_close`.
 - **Validation and execution:** `logisim_validate_project`,
   `logisim_truth_table`, `logisim_test_vector`, `logisim_test_bench`,
   `logisim_convert_project`, and `logisim_launch_gui`.
@@ -174,8 +205,10 @@ ports, and connect every child input.
 ### Debug a saved design
 
 `logisim_simulation_open` loads a private snapshot of `path` and an optional
-`circuit`. Send its session UUID to `logisim_simulation_step`. For DUO-2,
-the following request stops at halt and verifies the final PC and carry.
+`circuit`. Send its session UUID to `logisim_simulation_step`. The following
+example uses a separate DUO-2 CPU project, which is not included in this
+repository. It stops at halt and verifies the final PC and carry. Adjust the
+signal paths and expected values for your circuit.
 
 ```json
 {
